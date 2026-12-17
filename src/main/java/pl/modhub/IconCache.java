@@ -34,7 +34,13 @@ public class IconCache {
         try {
             byte[] raw = ModrinthApi.HTTP.send(ModrinthApi.req(url), BodyHandlers.ofByteArray()).body();
             BufferedImage src = ImageIO.read(new ByteArrayInputStream(raw));
-            if (src == null) return; // nieobsługiwany format (np. webp) -> zostaje zastępcza ikona z literą
+            if (src == null) {
+                // Java nie czyta WebP: pobierz tę samą ikonę przekonwertowaną na PNG przez wsrv.nl
+                String proxy = "https://wsrv.nl/?url=" + ModrinthApi.enc(url) + "&w=64&h=64&output=png";
+                raw = ModrinthApi.HTTP.send(ModrinthApi.req(proxy), BodyHandlers.ofByteArray()).body();
+                src = ImageIO.read(new ByteArrayInputStream(raw));
+            }
+            if (src == null) return; // nadal nieczytelna -> zostaje zastępczy kafelek z literą
             BufferedImage dst = new BufferedImage(32, 32, BufferedImage.TYPE_INT_ARGB);
             Graphics2D g = dst.createGraphics();
             g.setRenderingHint(RenderingHints.KEY_INTERPOLATION, RenderingHints.VALUE_INTERPOLATION_BILINEAR);
