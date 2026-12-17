@@ -13,7 +13,7 @@ import java.util.*;
 
 public class ModrinthApi {
     static final HttpClient HTTP = HttpClient.newBuilder().followRedirects(HttpClient.Redirect.NORMAL).build();
-    public record Hit(String slug, String title, int downloads) {}
+    public record Hit(String slug, String title, String desc, int downloads, String iconUrl) {}
 
     static String enc(String s) { return URLEncoder.encode(s, StandardCharsets.UTF_8); }
     static HttpRequest req(String url) {
@@ -29,11 +29,13 @@ public class ModrinthApi {
         var c = ModHubConfig.get();
         String facets = "[[\"project_type:mod\"],[\"versions:" + c.gameVersion() + "\"],[\"categories:" + c.loader + "\"]]";
         var o = json("https://api.modrinth.com/v2/search?query=" + enc(q) + "&limit=" + limit + "&offset=" + offset
-                + "&index=downloads&facets=" + enc(facets)).getAsJsonObject();
+                + "&index=" + (q.isBlank() ? "downloads" : "relevance") + "&facets=" + enc(facets)).getAsJsonObject();
         List<Hit> out = new ArrayList<>();
         for (var e : o.getAsJsonArray("hits")) {
             var h = e.getAsJsonObject();
-            out.add(new Hit(h.get("slug").getAsString(), h.get("title").getAsString(), h.get("downloads").getAsInt()));
+            String icon = h.has("icon_url") && !h.get("icon_url").isJsonNull() ? h.get("icon_url").getAsString() : null;
+            out.add(new Hit(h.get("slug").getAsString(), h.get("title").getAsString(),
+                    h.get("description").getAsString(), h.get("downloads").getAsInt(), icon));
         }
         return out;
     }
