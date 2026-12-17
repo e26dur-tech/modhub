@@ -1,6 +1,7 @@
 package pl.modhub;
 
 import net.minecraft.client.MinecraftClient;
+import net.minecraft.client.font.TextRenderer;
 import net.minecraft.client.gl.RenderPipelines;
 import net.minecraft.client.gui.DrawContext;
 import net.minecraft.client.gui.screen.ConfirmScreen;
@@ -10,28 +11,43 @@ import net.minecraft.client.gui.widget.TextFieldWidget;
 import net.minecraft.text.Text;
 import net.minecraft.util.Formatting;
 import net.minecraft.util.Identifier;
+import org.lwjgl.glfw.GLFW;
 import java.nio.file.Path;
 import java.util.List;
 import java.util.Map;
 import java.util.concurrent.CompletableFuture;
 import java.util.concurrent.ConcurrentHashMap;
+import java.util.concurrent.CopyOnWriteArrayList;
 
 public class ModHubScreen extends Screen {
     enum Mode { SEARCH, INSTALLED, CONFIG }
     enum St { IDLE, LOADING, DONE, ERROR }
 
     static final String[] FPS_PACK = {"sodium", "lithium", "ferrite-core", "modernfix", "entityculling", "immediatelyfast"};
-    static final int CH = 38, PITCH = 42, LS = 82, LI = 58;
+    static final String[][] SORTS = {{"Auto", ""}, {"Pobrania", "downloads"}, {"Trafność", "relevance"},
+            {"Obserwujący", "follows"}, {"Najnowsze", "newest"}, {"Ostatnio zaktualizowane", "updated"}};
+    static final Map<Kind, String[]> CATS = Map.of(
+            Kind.MOD, new String[]{"", "optimization", "utility", "technology", "magic", "adventure", "decoration", "equipment",
+                    "food", "game-mechanics", "library", "management", "mobs", "storage", "transportation", "worldgen",
+                    "social", "minigame", "cursed", "economy"},
+            Kind.PACK, new String[]{"", "vanilla-like", "realistic", "simplistic", "cartoon", "fantasy", "tweaks", "combat",
+                    "utility", "decoration", "16x", "32x", "64x", "128x"},
+            Kind.SHADER, new String[]{"", "vanilla-like", "realistic", "semi-realistic", "cartoon", "fantasy", "atmosphere",
+                    "path-tracing", "potato", "low"});
+
+    static final int CH = 38, PITCH = 42, LS = 106, LI = 58, CHUNK = 20;
     static final int WHITE = 0xFFFFFFFF, GRAY = 0xFFA0A8B0, DIM = 0xFF7F8A94, GREEN = 0xFF55FF77, RED = 0xFFFF6B6B, YELLOW = 0xFFFFD866;
 
     final Screen parent;
     Mode mode = Mode.SEARCH;
     Kind cat = Kind.MOD;
-    String query = "";
-    int page = 0, per = 3, lastPer = -1, perInst = 3, left, pw;
-    boolean loaded = false;
-    volatile boolean scanning = false;
-    volatile List<ModrinthApi.Hit> hits = List.of();
+    String typed = "", query = "";
+    int per = 3, perI = 3, left, pw, scrollS = 0, scrollI = 0, sortIdx = 0;
+    final int[] catIdx = new int[3];
+    boolean loaded = false, focusBox = false, enterDown = false;
+    volatile boolean scanning = false, more = false, loadingMore = false;
+    volatile int gen = 0;
+    volatile List<ModrinthApi.Hit> results = new CopyOnWriteArrayList<>();
     volatile String status = "";
     volatile int statusColor = WHITE;
     final Map<String, St> states = new ConcurrentHashMap<>();
@@ -69,7 +85,7 @@ public class ModHubScreen extends Screen {
     }
 
     void tab(String t, Mode m, int x, int w) {
-        ButtonWidget b = btn(Text.literal(t), x, 8, w, () -> { mode = m; page = 0; clearAndInit(); });
+        ButtonWidget b = btn(Text.literal(t), x, 8, w, () -> { mode = m; clearAndInit(); });
         b.active = mode != m;
     }
 
@@ -77,7 +93,7 @@ public class ModHubScreen extends Screen {
         int tw = (pw - 8) / 3, i = 0;
         for (Kind k : Kind.values()) {
             ButtonWidget b = btn(Text.literal(k.label), left + i * (tw + 4), 32, tw, () -> {
-                cat = k; page = 0; loaded = false; hits = List.of();
+                cat = k; scrollS = 0; scrollI = 0; loaded = false; results = new CopyOnWriteArrayList<>();
                 setStatus(k == Kind.SHADER ? "Shadery wymagają moda Iris Shaders (zakładka Mody)" : "", DIM);
                 clearAndInit();
             });
@@ -86,24 +102,35 @@ public class ModHubScreen extends Screen {
         }
     }
 
-    void footer(Runnable prev, Runnable next) {
-        btn(Text.literal("<"), left, height - 28, 28, prev);
-        btn(Text.literal(">"), left + 32, height - 28, 28, next);
-        btn(Text.literal("Zamknij"), left + pw - 70, height - 28, 70, this::close);
-    }
+    void closeBtn() { btn(Text.literal("Zamknij"), left + pw - 70, height - 28, 70, this::close); }
 
     // ---------- SZUKAJ ----------
-    void initSearch() {
-        per = Math.max(2, Math.min(6, (height - 48 - LS) / PITCH));
-        box = new TextFieldWidget(textRenderer, left, 56, pw - 84, 20, Text.empty());
-        box.setPlaceholder(Text.literal("Szukaj: " + cat.label.toLowerCase() + "…"));
-        box.setText(query);
-        addDrawableChild(box);
-        btn(Text.literal("Szukaj"), left + pw - 80, 56, 80, () -> { query = box.getText(); page = 0; search(); });
+    int fromS() { return Math.max(0, Math.min(scrollS, results.size() - per)); }
 
-        var list = hits;
-        for (int i = 0; i < Math.min(list.size(), per); i++) {
+    void initSearch() {
+        per = Math.max(2, Math.min(8, (height - 48 - LS) / PITCH));
+        box = new TextFieldWidget(textRenderer, left, 56, pw - 84, 20, Text.empty());
+        box.setMaxLength(64);
+        box.setPlaceholder(Text.literal("Szukaj: " + cat.label.toLowerCase() + "…  (Enter)"));
+        box.setChangedListener(t -> typed = t);
+        box.setText(typed);
+        addDrawableChild(box);
+        if (focusBox) setFocused(box);
+        btn(Text.literal("Szukaj"), left + pw - 80, 56, 80, this::applySearch);
+
+        int hw = (pw - 4) / 2;
+        btn(Text.literal("Sortuj: " + SORTS[sortIdx][0]), left, 80, hw,
+                () -> { sortIdx = (sortIdx + 1) % SORTS.length; loaded = false; scrollS = 0; clearAndInit(); });
+        String[] cl = CATS.get(cat);
+        int ci = catIdx[cat.ordinal()];
+        btn(Text.literal("Kategoria: " + (cl[ci].isEmpty() ? "wszystkie" : cl[ci])), left + hw + 4, 80, hw,
+                () -> { catIdx[cat.ordinal()] = (ci + 1) % cl.length; loaded = false; scrollS = 0; clearAndInit(); });
+
+        var list = results;
+        int from = fromS();
+        for (int i = from; i < Math.min(list.size(), from + per); i++) {
             var h = list.get(i);
+            int y = LS + (i - from) * PITCH;
             if (!states.containsKey(h.slug()) && ModrinthApi.alreadyInstalled(h.slug(), cat)) states.put(h.slug(), St.DONE);
             St st = states.getOrDefault(h.slug(), St.IDLE);
             Text label = switch (st) {
@@ -112,24 +139,41 @@ public class ModHubScreen extends Screen {
                 case DONE -> Text.literal("✔ Gotowe").formatted(Formatting.GREEN);
                 case ERROR -> Text.literal("Ponów").formatted(Formatting.RED);
             };
-            ButtonWidget b = btn(label, left + pw - 80, LS + i * PITCH + 9, 74, () -> install(h));
+            ButtonWidget b = btn(label, left + pw - 80, y + 2, 74, 17, () -> install(h));
             b.active = st == St.IDLE || st == St.ERROR;
+            btn(Text.literal("Szczegóły"), left + pw - 80, y + 21, 74, 17,
+                    () -> MinecraftClient.getInstance().setScreen(new ModDetailScreen(this, h, cat)));
         }
-        footer(() -> { if (page > 0) { page--; search(); } },
-               () -> { if (hits.size() >= per) { page++; search(); } });
-        if (cat == Kind.MOD) btn(Text.literal("Pakiet FPS"), left + pw - 174, height - 28, 100, this::installFpsPack);
+        if (cat == Kind.MOD) btn(Text.literal("Pakiet FPS"), left, height - 28, 100, this::installFpsPack);
+        closeBtn();
 
-        if (!loaded || per != lastPer) { loaded = true; lastPer = per; search(); }
+        if (!loaded) { loaded = true; fetch(true); }
+        else if (more && !loadingMore && from + per >= list.size() - 1) fetch(false);
     }
 
-    void search() {
-        setStatus("Szukam…", WHITE);
-        String qq = query; int pg = page, pp = per; Kind k = cat;
+    void applySearch() { query = typed; scrollS = 0; fetch(true); }
+
+    /** reset = nowe wyszukiwanie od początku, inaczej dociąga kolejną porcję wyników (nieskończone przewijanie). */
+    void fetch(boolean reset) {
+        if (reset) { gen++; results = new CopyOnWriteArrayList<>(); more = false; }
+        int g = gen, off = results.size();
+        String qq = query, sort = SORTS[sortIdx][1], cg = CATS.get(cat)[catIdx[cat.ordinal()]];
+        Kind k = cat;
+        var target = results;
+        loadingMore = true;
+        setStatus(reset ? "Szukam…" : "Wczytuję więcej…", WHITE);
         CompletableFuture.runAsync(() -> {
             try {
-                hits = ModrinthApi.search(qq, pg * pp, pp, k);
-                setStatus("Wyniki: " + hits.size() + "  •  strona " + (pg + 1), DIM);
-            } catch (Exception e) { setStatus("✖ Błąd wyszukiwania: " + e.getMessage(), RED); }
+                var p = ModrinthApi.search(qq, off, CHUNK, k, sort, cg);
+                if (g == gen) {
+                    target.addAll(p.hits());
+                    more = !p.hits().isEmpty() && off + p.hits().size() < p.total();
+                    setStatus("Wyniki: " + target.size() + " z " + p.total(), DIM);
+                }
+            } catch (Exception e) {
+                if (g == gen) { more = false; setStatus("✖ Błąd wyszukiwania: " + e.getMessage(), RED); }
+            }
+            loadingMore = false;
             refresh();
         });
     }
@@ -171,32 +215,35 @@ public class ModHubScreen extends Screen {
     }
 
     // ---------- ZAINSTALOWANE ----------
+    int fromI(int size) { return Math.max(0, Math.min(scrollI, size - perI)); }
+
     void initInstalled() {
-        perInst = Math.max(2, Math.min(6, (height - 48 - LI) / PITCH));
+        perI = Math.max(2, Math.min(8, (height - 48 - LI) / PITCH));
         var sc = scans.get(cat);
         if (sc == null) {
             if (!scanning) scan();
-        } else {
-            var items = sc.items();
-            int from = page * perInst;
-            for (int i = from; i < Math.min(items.size(), from + perInst); i++) {
-                var it = items.get(i);
-                if (it.note != null) continue;
-                int y = LI + (i - from) * PITCH, bx = left + pw - 80;
-                if (it.newer != null)
-                    btn(Text.literal("↑ Aktualizuj").formatted(Formatting.GREEN), bx, y + 2, 74, 17, () -> confirmUpdate(it));
-                if (cat == Kind.MOD) {
-                    btn(Text.literal(it.disabled ? "Włącz" : "Wyłącz"), bx, y + 21, 40, 17, () -> toggle(it));
-                    btn(Text.literal("Usuń").formatted(Formatting.RED), bx + 42, y + 21, 32, 17, () -> confirmDelete(it));
-                } else {
-                    btn(Text.literal("Usuń").formatted(Formatting.RED), bx, y + 21, 74, 17, () -> confirmDelete(it));
-                }
-            }
-            footer(() -> { if (page > 0) { page--; clearAndInit(); } },
-                   () -> { if ((page + 1) * perInst < items.size()) { page++; clearAndInit(); } });
+            closeBtn();
             return;
         }
-        footer(() -> {}, () -> {});
+        var items = sc.items();
+        int from = fromI(items.size());
+        for (int i = from; i < Math.min(items.size(), from + perI); i++) {
+            var it = items.get(i);
+            if (it.note != null) continue;
+            int y = LI + (i - from) * PITCH, bx = left + pw - 80;
+            if (it.newer != null)
+                btn(Text.literal("↑ Aktualizuj").formatted(Formatting.GREEN), bx, y + 2, 74, 17, () -> confirmUpdate(it));
+            if (cat == Kind.MOD) {
+                btn(Text.literal(it.disabled ? "Włącz" : "Wyłącz"), bx, y + 21, 40, 17, () -> toggle(it));
+                btn(Text.literal("Usuń").formatted(Formatting.RED), bx + 42, y + 21, 32, 17, () -> confirmDelete(it));
+            } else {
+                btn(Text.literal("Usuń").formatted(Formatting.RED), bx, y + 21, 74, 17, () -> confirmDelete(it));
+            }
+        }
+        long n = items.stream().filter(i -> i.newer != null && i.note == null).count();
+        ButtonWidget all = btn(Text.literal("↑ Aktualizuj wszystko (" + n + ")"), left, height - 28, 170, this::confirmUpdateAll);
+        all.active = n > 0;
+        closeBtn();
     }
 
     void scan() {
@@ -222,11 +269,26 @@ public class ModHubScreen extends Screen {
 
     void confirmDelete(ModrinthApi.Item it) {
         Kind k = cat;
-        ask("Usunąć „" + it.name() + "”?", "Plik: " + it.file + ". Tej operacji nie można cofnąć.", "Usuń", () -> {
-            boolean now = ModManager.delete(it.path, k == Kind.MOD);
-            it.note = now ? "✔ Usunięto" : "Usunięcie po zamknięciu gry";
-            it.noteColor = now ? GREEN : YELLOW;
-            setStatus(it.note + ": " + it.name(), it.noteColor);
+        String warn = "";
+        var sc0 = scans.get(k);
+        if (it.projectId != null && sc0 != null) {
+            var names = sc0.items().stream()
+                    .filter(o -> o != it && !o.disabled && o.note == null && o.requires.contains(it.projectId))
+                    .map(ModrinthApi.Item::name).toList();
+            if (!names.isEmpty())
+                warn = " UWAGA: wymagają go inne mody: " + String.join(", ", names) + " — gra może się nie uruchomić.";
+        }
+        ask("Usunąć „" + it.name() + "”?", "Plik: " + it.file + ". Tej operacji nie można cofnąć." + warn, "Usuń", () -> {
+            boolean now = ModManager.delete(it.path, false);
+            if (now) {
+                var sc = scans.get(k);
+                if (sc != null) sc.items().remove(it);
+                setStatus("✔ Usunięto: " + it.name() + (k == Kind.MOD ? " — zrestartuj grę" : ""), GREEN);
+            } else {
+                it.note = "Usunięcie po zamknięciu gry";
+                it.noteColor = YELLOW;
+                setStatus("Plik jest używany przez grę — zostanie usunięty po jej zamknięciu: " + it.name(), YELLOW);
+            }
             clearAndInit();
         });
     }
@@ -235,11 +297,29 @@ public class ModHubScreen extends Screen {
         String n = it.file;
         String to = n.endsWith(".disabled") ? n.substring(0, n.length() - 9) : n + ".disabled";
         Path target = it.path.resolveSibling(to);
-        boolean now = ModManager.rename(it.path, target, true);
-        it.note = (it.disabled ? "Włączenie" : "Wyłączenie") + " po zamknięciu gry";
-        it.noteColor = YELLOW;
-        setStatus(it.note + ": " + it.name(), YELLOW);
+        boolean now = ModManager.rename(it.path, target, false);
+        if (now) {
+            it.path = target;
+            it.file = to;
+            it.disabled = !it.disabled;
+            setStatus("✔ " + (it.disabled ? "Wyłączono" : "Włączono") + ": " + it.name() + " — zrestartuj grę", GREEN);
+        } else {
+            it.note = (it.disabled ? "Włączenie" : "Wyłączenie") + " po zamknięciu gry";
+            it.noteColor = YELLOW;
+            setStatus(it.note + ": " + it.name(), YELLOW);
+        }
         clearAndInit();
+    }
+
+    /** Pobiera nową wersję i usuwa starą. Rzuca wyjątek przy błędzie pobierania. */
+    void updateOne(ModrinthApi.Item it, Kind k) throws Exception {
+        it.note = "Pobieranie " + it.newName + "…";
+        it.noteColor = WHITE;
+        ModrinthApi.download(it.newer, k);
+        ModManager.delete(it.path, false);
+        it.note = "✔ Zaktualizowano do " + it.newName + (k == Kind.MOD ? " (restart gry)" : "");
+        it.noteColor = GREEN;
+        it.newer = null;
     }
 
     void confirmUpdate(ModrinthApi.Item it) {
@@ -253,11 +333,7 @@ public class ModHubScreen extends Screen {
                     clearAndInit();
                     CompletableFuture.runAsync(() -> {
                         try {
-                            ModrinthApi.download(it.newer, k);
-                            boolean now = ModManager.delete(it.path, k == Kind.MOD);
-                            it.note = "✔ Zaktualizowano do " + it.newName + (k == Kind.MOD ? " (restart gry)" : "");
-                            it.noteColor = GREEN;
-                            it.newer = null;
+                            updateOne(it, k);
                             setStatus("✔ " + it.name() + " zaktualizowany" + (k == Kind.MOD ? " — zrestartuj grę" : ""), GREEN);
                         } catch (Exception e) {
                             it.note = null;
@@ -268,16 +344,79 @@ public class ModHubScreen extends Screen {
                 });
     }
 
+    void confirmUpdateAll() {
+        var sc = scans.get(cat);
+        if (sc == null) return;
+        Kind k = cat;
+        List<ModrinthApi.Item> todo = sc.items().stream().filter(i -> i.newer != null && i.note == null).toList();
+        if (todo.isEmpty()) return;
+        String names = String.join(", ", todo.stream().limit(5).map(ModrinthApi.Item::name).toList()) + (todo.size() > 5 ? "…" : "");
+        ask("Zaktualizować wszystko (" + todo.size() + ")?",
+                names + ". Stare wersje zostaną usunięte" + (k == Kind.MOD ? " po zamknięciu gry." : "."),
+                "Aktualizuj wszystko", () -> {
+                    for (var it : todo) { it.note = "Oczekuje…"; it.noteColor = DIM; }
+                    clearAndInit();
+                    CompletableFuture.runAsync(() -> {
+                        int ok = 0, fail = 0, n = 0;
+                        for (var it : todo) {
+                            n++;
+                            setStatus("Aktualizuję " + n + "/" + todo.size() + ": " + it.name() + "…", WHITE);
+                            try { updateOne(it, k); ok++; }
+                            catch (Exception e) { it.note = "✖ " + e.getMessage(); it.noteColor = RED; fail++; }
+                            refresh();
+                        }
+                        setStatus("✔ Zaktualizowano " + ok + "/" + todo.size() + (fail > 0 ? " (błędy: " + fail + ")" : "")
+                                + (k == Kind.MOD ? " — zrestartuj grę" : ""), fail > 0 ? YELLOW : GREEN);
+                        refresh();
+                    });
+                });
+    }
+
     // ---------- CONFIG ----------
     void initConfig() {
         var c = ModHubConfig.get();
         btn(Text.literal("Auto-zależności: " + (c.autoDependencies ? "TAK" : "NIE")), left, 44, pw,
                 () -> { c.autoDependencies = !c.autoDependencies; ModHubConfig.save(); clearAndInit(); });
-        btn(Text.literal("Loader: " + c.loader), left, 68, pw,
-                () -> { c.loader = c.loader.equals("fabric") ? "quilt" : "fabric"; ModHubConfig.save(); loaded = false; scans.clear(); clearAndInit(); });
+        btn(Text.literal("Loader: " + c.loader), left, 68, pw, () -> {
+            c.loader = c.loader.equals("fabric") ? "quilt" : "fabric";
+            ModHubConfig.save(); loaded = false; scans.clear(); clearAndInit();
+        });
         ButtonWidget v = btn(Text.literal("Wersja MC: " + c.gameVersion()), left, 92, pw, () -> {});
         v.active = false;
-        btn(Text.literal("Zamknij"), left + pw - 70, height - 28, 70, this::close);
+        closeBtn();
+    }
+
+    // ---------- ENTER i KÓŁKO MYSZY ----------
+    @Override
+    public void tick() {
+        super.tick();
+        if (mode == Mode.SEARCH && box != null) {
+            focusBox = box.isFocused();
+            long w = MinecraftClient.getInstance().getWindow().getHandle();
+            boolean down = GLFW.glfwGetKey(w, GLFW.GLFW_KEY_ENTER) == GLFW.GLFW_PRESS
+                    || GLFW.glfwGetKey(w, GLFW.GLFW_KEY_KP_ENTER) == GLFW.GLFW_PRESS;
+            if (down && !enterDown && focusBox) applySearch();
+            enterDown = down;
+        }
+    }
+
+    @Override
+    public boolean mouseScrolled(double mouseX, double mouseY, double horizontalAmount, double verticalAmount) {
+        int step = verticalAmount > 0 ? -1 : 1;
+        if (mode == Mode.SEARCH) {
+            int n = Math.max(0, Math.min(Math.max(0, results.size() - per), fromS() + step));
+            if (n != scrollS) { scrollS = n; clearAndInit(); }
+            return true;
+        }
+        if (mode == Mode.INSTALLED) {
+            var sc = scans.get(cat);
+            if (sc != null) {
+                int n = Math.max(0, Math.min(Math.max(0, sc.items().size() - perI), fromI(sc.items().size()) + step));
+                if (n != scrollI) { scrollI = n; clearAndInit(); }
+            }
+            return true;
+        }
+        return super.mouseScrolled(mouseX, mouseY, horizontalAmount, verticalAmount);
     }
 
     // ---------- RYSOWANIE ----------
@@ -287,7 +426,7 @@ public class ModHubScreen extends Screen {
         return String.valueOf(n);
     }
 
-    void drawIcon(DrawContext ctx, String url, String title, int x, int y) {
+    static void drawIconTile(DrawContext ctx, TextRenderer tr, String url, String title, int x, int y) {
         Identifier ic = IconCache.get(url);
         if (ic != null) {
             ctx.drawTexture(RenderPipelines.GUI_TEXTURED, ic, x, y, 0f, 0f, 32, 32, 32, 32);
@@ -295,8 +434,17 @@ public class ModHubScreen extends Screen {
             int col = 0xFF000000 | ((title.hashCode() & 0x7F7F7F) + 0x303030);
             ctx.fill(x, y, x + 32, y + 32, col);
             String l = title.isEmpty() ? "?" : title.substring(0, 1).toUpperCase();
-            ctx.drawCenteredTextWithShadow(textRenderer, Text.literal(l), x + 16, y + 12, WHITE);
+            ctx.drawCenteredTextWithShadow(tr, Text.literal(l), x + 16, y + 12, WHITE);
         }
+    }
+
+    void scrollbar(DrawContext ctx, int top, int rows, int total, int from) {
+        if (total <= rows) return;
+        int h = rows * PITCH - 4, x = left + pw + 3;
+        ctx.fill(x, top, x + 3, top + h, 0xFF2A2F36);
+        int th = Math.max(10, h * rows / total);
+        int ty = top + (h - th) * from / (total - rows);
+        ctx.fill(x, ty, x + 3, ty + th, 0xFF7A8794);
     }
 
     @Override
@@ -307,9 +455,10 @@ public class ModHubScreen extends Screen {
         if (mode == Mode.INSTALLED) drawInstalledCards(ctx, mx, my);
         if (mode == Mode.CONFIG)
             ctx.drawTextWithShadow(textRenderer, Text.literal("Zmiana loadera dotyczy wyszukiwania i instalacji modów."), left, 120, DIM);
-        ctx.drawTextWithShadow(textRenderer, Text.literal(trim(status, pw)), left, height - 42, statusColor);
-        if (mode != Mode.CONFIG)
-            ctx.drawTextWithShadow(textRenderer, Text.literal("Strona " + (page + 1)), left + 66, height - 22, DIM);
+        String hint = mode == Mode.CONFIG ? "" : "kółko myszy = przewijanie";
+        int hw = textRenderer.getWidth(hint);
+        ctx.drawTextWithShadow(textRenderer, Text.literal(trim(status, pw - hw - 8)), left, height - 42, statusColor);
+        if (!hint.isEmpty()) ctx.drawTextWithShadow(textRenderer, Text.literal(hint), left + pw - hw, height - 42, DIM);
     }
 
     void card(DrawContext ctx, int y, boolean hov, int accent) {
@@ -318,19 +467,21 @@ public class ModHubScreen extends Screen {
     }
 
     void drawSearchCards(DrawContext ctx, int mx, int my) {
-        var list = hits;
-        for (int i = 0; i < Math.min(list.size(), per); i++) {
+        var list = results;
+        int from = fromS();
+        for (int i = from; i < Math.min(list.size(), from + per); i++) {
             var h = list.get(i);
-            int y = LS + i * PITCH;
+            int y = LS + (i - from) * PITCH;
             St st = states.getOrDefault(h.slug(), St.IDLE);
             card(ctx, y, mx >= left && mx < left + pw && my >= y && my < y + CH,
                     st == St.DONE ? 0xFF3DDC6B : st == St.ERROR ? 0xFFE05555 : 0xFF3A4651);
-            drawIcon(ctx, h.iconUrl(), h.title(), left + 7, y + 3);
+            drawIconTile(ctx, textRenderer, h.iconUrl(), h.title(), left + 7, y + 3);
             int tw = pw - 46 - 88;
             ctx.drawTextWithShadow(textRenderer, Text.literal(trim(h.title(), tw)), left + 46, y + 5, WHITE);
             ctx.drawTextWithShadow(textRenderer, Text.literal(trim(h.desc(), tw)), left + 46, y + 16, GRAY);
             ctx.drawTextWithShadow(textRenderer, Text.literal("↓ " + fmt(h.downloads()) + " pobrań"), left + 46, y + 27, DIM);
         }
+        scrollbar(ctx, LS, per, list.size(), from);
     }
 
     void drawInstalledCards(DrawContext ctx, int mx, int my) {
@@ -341,13 +492,13 @@ public class ModHubScreen extends Screen {
             ctx.drawCenteredTextWithShadow(textRenderer, Text.literal("Brak plików w folderze „" + cat.folder + "”"), width / 2, LI + 20, DIM);
             return;
         }
-        int from = page * perInst;
-        for (int i = from; i < Math.min(items.size(), from + perInst); i++) {
+        int from = fromI(items.size());
+        for (int i = from; i < Math.min(items.size(), from + perI); i++) {
             var it = items.get(i);
             int y = LI + (i - from) * PITCH;
             card(ctx, y, mx >= left && mx < left + pw && my >= y && my < y + CH,
                     it.note != null ? 0xFF3DDC6B : it.newer != null ? 0xFFFFD866 : 0xFF3A4651);
-            drawIcon(ctx, it.iconUrl, it.name(), left + 7, y + 3);
+            drawIconTile(ctx, textRenderer, it.iconUrl, it.name(), left + 7, y + 3);
             int tw = pw - 46 - 88;
             String title = (it.disabled ? "[OFF] " : "") + it.name();
             ctx.drawTextWithShadow(textRenderer, Text.literal(trim(title, tw)), left + 46, y + 5, it.disabled ? DIM : WHITE);
@@ -359,6 +510,7 @@ public class ModHubScreen extends Screen {
             else { l3 = "spoza Modrinth"; c3 = DIM; }
             ctx.drawTextWithShadow(textRenderer, Text.literal(trim(l3, tw)), left + 46, y + 27, c3);
         }
+        scrollbar(ctx, LI, perI, items.size(), from);
     }
 
     @Override
