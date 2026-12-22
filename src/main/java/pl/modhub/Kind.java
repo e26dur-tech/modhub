@@ -12,6 +12,11 @@ public enum Kind {
 
     Kind(String label, String type, String folder) { this.label = label; this.type = type; this.folder = folder; }
 
+    public static Kind ofType(String t) {
+        for (Kind k : values()) if (k.type.equals(t)) return k;
+        return null;
+    }
+
     public Path dir() { return FabricLoader.getInstance().getGameDir().resolve(folder); }
 
     public boolean matches(String name) {
