@@ -20,6 +20,7 @@ public class ModrinthApi {
     public record Hit(String slug, String title, String desc, int downloads, String iconUrl) {}
     public record Scan(List<Item> items, String error) {}
     public record Page(List<Hit> hits, int total) {}
+    public record Proj(String id, String slug, String title, String iconUrl, String type) {}
 
     /** Szczegóły projektu do podglądu. */
     public static class Detail {
@@ -197,6 +198,41 @@ public class ModrinthApi {
                 String pid = o.get("project_id").getAsString();
                 if (pid.equals("P7dR8mSH") && FabricLoader.getInstance().isModLoaded("fabric-api")) continue;
                 try { done.addAll(install(pid, depth + 1, Kind.MOD)); } catch (Exception ignored) {}
+            }
+        }
+        return done;
+    }
+
+    /** Informacje o projektach po ID (tytuł, ikona, typ). */
+    public static Map<String, Proj> projects(Collection<String> ids) throws Exception {
+        Map<String, Proj> m = new HashMap<>();
+        List<String> all = new ArrayList<>(ids);
+        for (int i = 0; i < all.size(); i += 50) {
+            var sub = all.subList(i, Math.min(all.size(), i + 50));
+            var res = json(BASE + "/projects?ids=" + enc(arr(sub).toString())).getAsJsonArray();
+            for (var x : res) {
+                var o = x.getAsJsonObject();
+                m.put(str(o, "id"), new Proj(str(o, "id"), str(o, "slug"), str(o, "title"), iconOf(o), str(o, "project_type")));
+            }
+        }
+        return m;
+    }
+
+    /** Instaluje projekt po ID, pomijając to, co już jest (have = ID zainstalowanych projektów). */
+    public static List<String> installById(String id, Kind kind, Set<String> have, int depth) throws Exception {
+        List<String> done = new ArrayList<>();
+        if (have.contains(id)) return done;
+        var ver = latestVersion(id, kind);
+        done.add(download(ver, kind));
+        have.add(id);
+        if (kind == Kind.MOD && ModHubConfig.get().autoDependencies && depth < 3) {
+            for (var d : ver.getAsJsonArray("dependencies")) {
+                var o = d.getAsJsonObject();
+                if (!"required".equals(str(o, "dependency_type")) || !o.has("project_id") || o.get("project_id").isJsonNull()) continue;
+                String pid = o.get("project_id").getAsString();
+                if (pid.equals(Profiles.FABRIC_API) && FabricLoader.getInstance().isModLoaded("fabric-api")) continue;
+                if (have.contains(pid)) continue;
+                try { done.addAll(installById(pid, Kind.MOD, have, depth + 1)); } catch (Exception ignored) {}
             }
         }
         return done;
