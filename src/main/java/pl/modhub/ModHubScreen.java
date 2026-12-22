@@ -72,10 +72,11 @@ public class ModHubScreen extends Screen {
     protected void init() {
         pw = Math.min(width - 24, 360);
         left = (width - pw) / 2;
-        int tw = (pw - 8) / 3;
+        int tw = (pw - 12) / 4;
         tab("Szukaj", Mode.SEARCH, left, tw);
         tab("Zainstalowane", Mode.INSTALLED, left + tw + 4, tw);
-        tab("Config", Mode.CONFIG, left + 2 * (tw + 4), tw);
+        btn(Text.literal("Profile"), left + 2 * (tw + 4), 8, tw, () -> MinecraftClient.getInstance().setScreen(new ProfilesScreen(this)));
+        tab("Config", Mode.CONFIG, left + 3 * (tw + 4), tw);
         if (mode != Mode.CONFIG) cats();
         switch (mode) {
             case SEARCH -> initSearch();
